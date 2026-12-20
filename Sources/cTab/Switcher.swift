@@ -13,7 +13,7 @@ private struct Metrics {
     let icon: CGFloat
     /// How far tiles may shrink to fit the screen before the list starts scrolling.
     let minScale: CGFloat
-    static let icons = Metrics(cell: CGSize(width: 92, height: 92), icon: 64, minScale: 0.6)
+    static let icons = Metrics(cell: CGSize(width: 104, height: 104), icon: 60, minScale: 0.65)
     static let previews = Metrics(cell: CGSize(width: 232, height: 172), icon: 64, minScale: 0.5)
     static let pad: CGFloat = 12
     static let footer: CGFloat = 34 // the selected window's title, under the grid
@@ -434,6 +434,7 @@ private final class Cell: CALayer {
             // Thumbnail on top, a small icon and the title underneath (like Windows).
             label.isHidden = false
             label.string = title
+            label.alignmentMode = .left
             iconLayer.frame = CGRect(x: 10, y: 8, width: 18, height: 18)
             label.frame = CGRect(x: 34, y: 9, width: b.width - 44, height: 15)
             let box = CGRect(x: 8, y: 32, width: b.width - 16, height: b.height - 40)
@@ -447,10 +448,14 @@ private final class Cell: CALayer {
                 label.frame.size.width = b.width - 20
             }
         } else {
-            // Icons only; the selected window's title is shown under the grid.
-            label.isHidden = true
+            // Icon with a short title under it; the full title of the selection is under the grid.
             thumbLayer.isHidden = true
-            let icon = CGRect(x: ((b.width - iconSize) / 2).rounded(), y: ((b.height - iconSize) / 2).rounded(),
+            label.isHidden = false
+            label.string = title
+            label.alignmentMode = .center
+            label.frame = CGRect(x: 5, y: 7, width: b.width - 10, height: 15)
+            let above = label.frame.maxY + 2 // the icon is centred in the space above the title
+            let icon = CGRect(x: ((b.width - iconSize) / 2).rounded(), y: (above + (b.height - above - iconSize) / 2).rounded(),
                               width: iconSize, height: iconSize)
             iconLayer.frame = icon
             let badgeSize = (iconSize * 0.36).rounded()
