@@ -11,8 +11,10 @@ enum Defaults {
 private struct Metrics {
     let cell: CGSize
     let pad: CGFloat
-    static let icons = Metrics(cell: CGSize(width: 116, height: 112), pad: 14)
-    static let previews = Metrics(cell: CGSize(width: 232, height: 172), pad: 14)
+    /// How far tiles may shrink to fit the screen before the list starts scrolling.
+    let minScale: CGFloat
+    static let icons = Metrics(cell: CGSize(width: 116, height: 112), pad: 14, minScale: 0.6)
+    static let previews = Metrics(cell: CGSize(width: 232, height: 172), pad: 14, minScale: 0.5)
 }
 
 @MainActor
@@ -29,10 +31,17 @@ final class Switcher {
     private(set) var isActive = false
     private let panel: NSPanel
     private let canvas = Canvas()
+    private let content = CALayer() // holds all cells; moved up/down to scroll
     private var cells: [Cell] = []
     private var items: [SwitchItem] = []
     private var selection = 0
     private var columns = 1
+    private var rows = 1
+    private var visibleRows = 1
+    private var firstRow = 0
+    private var cellHeight: CGFloat = 0
+    private var cellScale: CGFloat = 1
+    private var pad: CGFloat = 0
     private var scale: CGFloat = 2
     private var pendingShow: DispatchWorkItem?
     private var apps: [pid_t: (name: String, icon: CGImage?)] = [:]
@@ -56,6 +65,8 @@ final class Switcher {
         background.layer?.cornerRadius = 16
         background.layer?.masksToBounds = true
         canvas.wantsLayer = true
+        canvas.layer?.masksToBounds = true
+        canvas.layer?.addSublayer(content)
         canvas.autoresizingMask = [.width, .height]
         background.addSubview(canvas)
         panel.contentView = background
@@ -164,8 +175,15 @@ final class Switcher {
         end(commit: true)
     }
 
+    func scroll(rows delta: Int) {
+        guard isActive, rows > visibleRows else { return }
+        move(delta * columns)
+    }
+
     private func index(at point: CGPoint) -> Int? {
-        cells.prefix(items.count).firstIndex { $0.frame.contains(point) }
+        guard let canvasLayer = canvas.layer else { return nil }
+        let p = content.convert(point, from: canvasLayer)
+        return cells.prefix(items.count).firstIndex { $0.frame.contains(p) }
     }
 
     // MARK: Drawing
@@ -176,27 +194,48 @@ final class Switcher {
             ?? NSScreen.main ?? NSScreen.screens[0]
         let area = screen.visibleFrame
         scale = screen.backingScaleFactor
-        columns = min(items.count, max(1, Int((area.width * 0.9 - 2 * m.pad) / m.cell.width)))
-        let rows = (items.count + columns - 1) / columns
-        let size = CGSize(width: CGFloat(columns) * m.cell.width + 2 * m.pad,
-                          height: CGFloat(rows) * m.cell.height + 2 * m.pad)
+        let n = items.count
+        let maxWidth = area.width * 0.9 - 2 * m.pad
+        let maxHeight = area.height * 0.85 - 2 * m.pad
+
+        // Too many windows: first shrink the tiles (down to a readable minimum), then scroll.
+        func grid(_ s: CGFloat) -> (cols: Int, rows: Int) {
+            let cols = min(n, max(1, Int(maxWidth / (m.cell.width * s))))
+            return (cols, (n + cols - 1) / cols)
+        }
+        var s: CGFloat = 1
+        while s > m.minScale, CGFloat(grid(s).rows) * m.cell.height * s > maxHeight { s -= 0.05 }
+        s = max(s, m.minScale)
+        let g = grid(s)
+        let cell = CGSize(width: (m.cell.width * s).rounded(), height: (m.cell.height * s).rounded())
+        cellScale = s
+        columns = g.cols
+        rows = g.rows
+        cellHeight = cell.height
+        visibleRows = min(rows, max(1, Int(maxHeight / cell.height)))
+        firstRow = 0
+        pad = m.pad
+
+        let size = CGSize(width: CGFloat(columns) * cell.width + 2 * m.pad,
+                          height: CGFloat(visibleRows) * cell.height + 2 * m.pad)
         panel.setFrame(NSRect(x: (area.midX - size.width / 2).rounded(), y: (area.midY - size.height / 2).rounded(),
                               width: size.width, height: size.height), display: false)
         canvas.frame = CGRect(origin: .zero, size: size)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        while cells.count < items.count {
-            let cell = Cell()
-            canvas.layer?.addSublayer(cell)
-            cells.append(cell)
+        content.frame = CGRect(x: m.pad, y: 0, width: CGFloat(columns) * cell.width, height: CGFloat(rows) * cell.height)
+        while cells.count < n {
+            let c = Cell()
+            content.addSublayer(c)
+            cells.append(c)
         }
-        for (i, cell) in cells.enumerated() {
-            cell.isHidden = i >= items.count
-            guard i < items.count else { continue }
-            cell.frame = CGRect(x: m.pad + CGFloat(i % columns) * m.cell.width,
-                                y: size.height - m.pad - CGFloat(i / columns + 1) * m.cell.height,
-                                width: m.cell.width, height: m.cell.height)
+        for (i, c) in cells.enumerated() {
+            c.isHidden = i >= n
+            guard i < n else { continue }
+            c.frame = CGRect(x: CGFloat(i % columns) * cell.width,
+                             y: CGFloat(rows - i / columns - 1) * cell.height,
+                             width: cell.width, height: cell.height)
             configure(i)
         }
         CATransaction.commit()
@@ -214,7 +253,7 @@ final class Switcher {
         }
         cells[i].configure(title: title, icon: info.icon,
                            thumb: previewsEnabled ? item.windowID.flatMap { thumbs[$0] } : nil,
-                           previews: previewsEnabled, dimmed: dimmed, scale: scale)
+                           previews: previewsEnabled, dimmed: dimmed, scale: scale, size: cellScale)
     }
 
     private func highlight() {
@@ -222,6 +261,12 @@ final class Switcher {
         CATransaction.setDisableActions(true)
         let accent = NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor
         for (i, cell) in cells.enumerated() { cell.backgroundColor = i == selection ? accent : nil }
+        // Keep the selected row on screen.
+        if rows > visibleRows {
+            let row = selection / max(columns, 1)
+            if row < firstRow { firstRow = row } else if row >= firstRow + visibleRows { firstRow = row - visibleRows + 1 }
+        }
+        content.frame.origin.y = pad - CGFloat(rows - firstRow - visibleRows) * cellHeight
         CATransaction.commit()
     }
 
@@ -247,10 +292,11 @@ final class Switcher {
     private func captureThumbnails() {
         guard #available(macOS 14.0, *) else { return }
         let wanted = Set(items.compactMap(\.windowID))
-        let box = CGSize(width: (Metrics.previews.cell.width - 16) * scale, height: (Metrics.previews.cell.height - 38) * scale)
+        let box = CGSize(width: (Metrics.previews.cell.width * cellScale - 16) * scale,
+                         height: (Metrics.previews.cell.height * cellScale - 38) * scale)
         Task { @MainActor in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
-            for window in content.windows where wanted.contains(window.windowID) {
+            guard let shareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
+            for window in shareable.windows where wanted.contains(window.windowID) {
                 let k = min(box.width / max(window.frame.width, 1), box.height / max(window.frame.height, 1))
                 let config = SCStreamConfiguration()
                 config.width = max(1, Int(window.frame.width * k))
@@ -281,6 +327,11 @@ private final class Canvas: NSView {
 
     override func mouseMoved(with event: NSEvent) { Switcher.shared.hover(at: convert(event.locationInWindow, from: nil)) }
     override func mouseDown(with event: NSEvent) { Switcher.shared.click(at: convert(event.locationInWindow, from: nil)) }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard abs(event.scrollingDeltaY) >= 1 else { return }
+        Switcher.shared.scroll(rows: event.scrollingDeltaY > 0 ? -1 : 1)
+    }
 }
 
 private final class Cell: CALayer {
@@ -305,7 +356,7 @@ private final class Cell: CALayer {
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, dimmed: Bool, scale: CGFloat) {
+    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, dimmed: Bool, scale: CGFloat, size s: CGFloat) {
         for layer in [self, iconLayer, thumbLayer, label] { layer.contentsScale = scale }
         label.string = title
         iconLayer.contents = icon
@@ -320,8 +371,9 @@ private final class Cell: CALayer {
             label.frame = CGRect(x: 30, y: 8, width: b.width - 38, height: 15)
             label.alignmentMode = .left
         } else {
-            iconLayer.frame = CGRect(x: (b.width - 64) / 2, y: (b.height - 64) / 2 + 10, width: 64, height: 64)
-            label.frame = CGRect(x: 6, y: 10, width: b.width - 12, height: 15)
+            let icon = (64 * s).rounded()
+            iconLayer.frame = CGRect(x: (b.width - icon) / 2, y: ((b.height - icon) / 2 + 10 * s).rounded(), width: icon, height: icon)
+            label.frame = CGRect(x: 6, y: (10 * s).rounded(), width: b.width - 12, height: 15)
             label.alignmentMode = .center
         }
     }

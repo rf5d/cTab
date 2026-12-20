@@ -52,6 +52,7 @@ app:
 
 run: app
 	-pkill -x $(APP)
+	@while pgrep -x $(APP) >/dev/null; do sleep 0.1; done
 	open $(BUNDLE)
 
 release: app
