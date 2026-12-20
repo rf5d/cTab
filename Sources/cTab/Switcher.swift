@@ -10,11 +10,32 @@ enum Defaults {
 
 private struct Metrics {
     let cell: CGSize
-    let pad: CGFloat
+    let icon: CGFloat
     /// How far tiles may shrink to fit the screen before the list starts scrolling.
     let minScale: CGFloat
-    static let icons = Metrics(cell: CGSize(width: 116, height: 112), pad: 14, minScale: 0.6)
-    static let previews = Metrics(cell: CGSize(width: 232, height: 172), pad: 14, minScale: 0.5)
+    static let icons = Metrics(cell: CGSize(width: 92, height: 92), icon: 64, minScale: 0.6)
+    static let previews = Metrics(cell: CGSize(width: 232, height: 172), icon: 64, minScale: 0.5)
+    static let pad: CGFloat = 12
+    static let footer: CGFloat = 34 // the selected window's title, under the grid
+}
+
+private enum Badge {
+    case minimized, otherSpace
+
+    /// Small white-on-dark symbols, rendered once.
+    static let images: [Badge: CGImage] = {
+        var result: [Badge: CGImage] = [:]
+        let config = NSImage.SymbolConfiguration(pointSize: 40, weight: .bold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white, NSColor(white: 0.1, alpha: 0.85)]))
+        for (badge, name) in [(Badge.minimized, "minus.circle.fill"), (.otherSpace, "arrow.up.forward.circle.fill")] {
+            var rect = NSRect(x: 0, y: 0, width: 64, height: 64)
+            if let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config),
+               let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                result[badge] = cg
+            }
+        }
+        return result
+    }()
 }
 
 @MainActor
@@ -31,7 +52,9 @@ final class Switcher {
     private(set) var isActive = false
     private let panel: NSPanel
     private let canvas = Canvas()
-    private let content = CALayer() // holds all cells; moved up/down to scroll
+    private let clip = CALayer()      // the visible part of the grid
+    private let content = CALayer()   // all cells; moved up and down inside `clip` to scroll
+    private let titleLayer = CATextLayer()
     private var cells: [Cell] = []
     private var items: [SwitchItem] = []
     private var selection = 0
@@ -41,7 +64,6 @@ final class Switcher {
     private var firstRow = 0
     private var cellHeight: CGFloat = 0
     private var cellScale: CGFloat = 1
-    private var pad: CGFloat = 0
     private var scale: CGFloat = 2
     private var pendingShow: DispatchWorkItem?
     private var apps: [pid_t: (name: String, icon: CGImage?)] = [:]
@@ -62,14 +84,20 @@ final class Switcher {
         background.blendingMode = .behindWindow
         background.state = .active
         background.wantsLayer = true
-        background.layer?.cornerRadius = 16
+        background.layer?.cornerRadius = 18
         background.layer?.masksToBounds = true
         canvas.wantsLayer = true
-        canvas.layer?.masksToBounds = true
-        canvas.layer?.addSublayer(content)
         canvas.autoresizingMask = [.width, .height]
         background.addSubview(canvas)
         panel.contentView = background
+
+        clip.masksToBounds = true
+        clip.addSublayer(content)
+        canvas.layer?.addSublayer(clip)
+
+        titleLayer.alignmentMode = .center
+        titleLayer.truncationMode = .middle
+        canvas.layer?.addSublayer(titleLayer)
     }
 
     // MARK: Keyboard (called from the event tap; returns true to swallow the event)
@@ -181,7 +209,7 @@ final class Switcher {
     }
 
     private func index(at point: CGPoint) -> Int? {
-        guard let canvasLayer = canvas.layer else { return nil }
+        guard let canvasLayer = canvas.layer, clip.frame.contains(point) else { return nil }
         let p = content.convert(point, from: canvasLayer)
         return cells.prefix(items.count).firstIndex { $0.frame.contains(p) }
     }
@@ -190,13 +218,14 @@ final class Switcher {
 
     private func layout() {
         let m = previewsEnabled ? Metrics.previews : Metrics.icons
+        let pad = Metrics.pad, footer = Metrics.footer
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
             ?? NSScreen.main ?? NSScreen.screens[0]
         let area = screen.visibleFrame
         scale = screen.backingScaleFactor
         let n = items.count
-        let maxWidth = area.width * 0.9 - 2 * m.pad
-        let maxHeight = area.height * 0.85 - 2 * m.pad
+        let maxWidth = area.width * 0.9 - 2 * pad
+        let maxHeight = area.height * 0.85 - 2 * pad - footer
 
         // Too many windows: first shrink the tiles (down to a readable minimum), then scroll.
         func grid(_ s: CGFloat) -> (cols: Int, rows: Int) {
@@ -214,17 +243,21 @@ final class Switcher {
         cellHeight = cell.height
         visibleRows = min(rows, max(1, Int(maxHeight / cell.height)))
         firstRow = 0
-        pad = m.pad
 
-        let size = CGSize(width: CGFloat(columns) * cell.width + 2 * m.pad,
-                          height: CGFloat(visibleRows) * cell.height + 2 * m.pad)
+        let gridSize = CGSize(width: CGFloat(columns) * cell.width, height: CGFloat(visibleRows) * cell.height)
+        // Never narrower than a readable title.
+        let size = CGSize(width: max(gridSize.width + 2 * pad, 320), height: gridSize.height + 2 * pad + footer)
         panel.setFrame(NSRect(x: (area.midX - size.width / 2).rounded(), y: (area.midY - size.height / 2).rounded(),
                               width: size.width, height: size.height), display: false)
         canvas.frame = CGRect(origin: .zero, size: size)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        content.frame = CGRect(x: m.pad, y: 0, width: CGFloat(columns) * cell.width, height: CGFloat(rows) * cell.height)
+        clip.frame = CGRect(x: ((size.width - gridSize.width) / 2).rounded(), y: pad + footer,
+                            width: gridSize.width, height: gridSize.height)
+        content.frame = CGRect(x: 0, y: 0, width: gridSize.width, height: CGFloat(rows) * cell.height)
+        titleLayer.frame = CGRect(x: pad + 8, y: pad + 4, width: size.width - 2 * pad - 16, height: 20)
+        titleLayer.contentsScale = scale
         while cells.count < n {
             let c = Cell()
             content.addSublayer(c)
@@ -242,31 +275,49 @@ final class Switcher {
         highlight()
     }
 
-    private func configure(_ i: Int) {
+    private func describe(_ i: Int) -> (title: String, app: String, badge: Badge?) {
         let item = items[i]
-        let info = appInfo(item.pid)
-        var title = info.name
-        var dimmed = false
-        if case .window(let w) = item {
-            if !w.title.isEmpty { title = w.title }
-            dimmed = w.minimized
+        let app = appInfo(item.pid).name
+        switch item {
+        case .window(let w):
+            return (w.title.isEmpty ? app : w.title, app, w.minimized ? .minimized : nil)
+        case .app:
+            return (app, "Other desktop", .otherSpace)
         }
-        cells[i].configure(title: title, icon: info.icon,
-                           thumb: previewsEnabled ? item.windowID.flatMap { thumbs[$0] } : nil,
-                           previews: previewsEnabled, dimmed: dimmed, scale: scale, size: cellScale)
+    }
+
+    private func configure(_ i: Int) {
+        let d = describe(i)
+        let m = previewsEnabled ? Metrics.previews : Metrics.icons
+        cells[i].configure(title: d.title, icon: appInfo(items[i].pid).icon,
+                           thumb: previewsEnabled ? items[i].windowID.flatMap { thumbs[$0] } : nil,
+                           previews: previewsEnabled, badge: d.badge.flatMap { Badge.images[$0] },
+                           iconSize: (m.icon * cellScale).rounded(), scale: scale)
     }
 
     private func highlight() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let accent = NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor
-        for (i, cell) in cells.enumerated() { cell.backgroundColor = i == selection ? accent : nil }
+        for (i, cell) in cells.enumerated() { cell.isSelected = i == selection }
+
         // Keep the selected row on screen.
         if rows > visibleRows {
             let row = selection / max(columns, 1)
             if row < firstRow { firstRow = row } else if row >= firstRow + visibleRows { firstRow = row - visibleRows + 1 }
         }
-        content.frame.origin.y = pad - CGFloat(rows - firstRow - visibleRows) * cellHeight
+        content.frame.origin.y = -CGFloat(rows - firstRow - visibleRows) * cellHeight
+
+        // The selected window's title, large, under the grid; the app name dimmer after it.
+        if items.indices.contains(selection) {
+            let d = describe(selection)
+            let text = NSMutableAttributedString(string: d.title, attributes: [
+                .font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white])
+            if d.app != d.title {
+                text.append(NSAttributedString(string: "  —  " + d.app, attributes: [
+                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor(white: 1, alpha: 0.55)]))
+            }
+            titleLayer.string = text
+        }
         CATransaction.commit()
     }
 
@@ -337,44 +388,74 @@ private final class Canvas: NSView {
 private final class Cell: CALayer {
     private let iconLayer = CALayer()
     private let thumbLayer = CALayer()
+    private let badgeLayer = CALayer()
     private let label = CATextLayer()
+    private static let selectedFill = NSColor(white: 1, alpha: 0.16).cgColor
+    private static let selectedBorder = NSColor(white: 1, alpha: 0.22).cgColor
+
+    var isSelected = false {
+        didSet {
+            backgroundColor = isSelected ? Cell.selectedFill : nil
+            borderWidth = isSelected ? 1 : 0
+        }
+    }
 
     override init() {
         super.init()
-        cornerRadius = 10
-        for layer in [thumbLayer, iconLayer] {
+        cornerRadius = 12
+        borderColor = Cell.selectedBorder
+        thumbLayer.cornerRadius = 6
+        thumbLayer.masksToBounds = true
+        for layer in [thumbLayer, iconLayer, badgeLayer] {
             layer.contentsGravity = .resizeAspect
             addSublayer(layer)
         }
         label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         label.fontSize = 11
-        label.foregroundColor = NSColor.white.cgColor
+        label.foregroundColor = NSColor(white: 1, alpha: 0.85).cgColor
         label.truncationMode = .end
+        label.alignmentMode = .left
         addSublayer(label)
     }
 
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, dimmed: Bool, scale: CGFloat, size s: CGFloat) {
-        for layer in [self, iconLayer, thumbLayer, label] { layer.contentsScale = scale }
-        label.string = title
+    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, badge: CGImage?,
+                   iconSize: CGFloat, scale: CGFloat) {
+        for layer in [self, iconLayer, thumbLayer, badgeLayer, label] { layer.contentsScale = scale }
         iconLayer.contents = icon
         thumbLayer.contents = thumb
-        iconLayer.opacity = dimmed ? 0.45 : 1
-        thumbLayer.opacity = dimmed ? 0.45 : 1
-        thumbLayer.isHidden = thumb == nil
+        badgeLayer.contents = badge
+        badgeLayer.isHidden = badge == nil
         let b = bounds
-        if previews, thumb != nil {
-            thumbLayer.frame = CGRect(x: 8, y: 30, width: b.width - 16, height: b.height - 38)
-            iconLayer.frame = CGRect(x: 8, y: 7, width: 18, height: 18)
-            label.frame = CGRect(x: 30, y: 8, width: b.width - 38, height: 15)
-            label.alignmentMode = .left
+
+        if previews {
+            // Thumbnail on top, a small icon and the title underneath (like Windows).
+            label.isHidden = false
+            label.string = title
+            iconLayer.frame = CGRect(x: 10, y: 8, width: 18, height: 18)
+            label.frame = CGRect(x: 34, y: 9, width: b.width - 44, height: 15)
+            let box = CGRect(x: 8, y: 32, width: b.width - 16, height: b.height - 40)
+            thumbLayer.isHidden = thumb == nil
+            thumbLayer.frame = box
+            let badgeSize = min(22, box.height / 3)
+            badgeLayer.frame = CGRect(x: box.maxX - badgeSize - 4, y: box.maxY - badgeSize - 4, width: badgeSize, height: badgeSize)
+            if thumb == nil { // no preview yet: a big icon in its place
+                iconLayer.frame = CGRect(x: box.midX - iconSize / 2, y: box.midY - iconSize / 2, width: iconSize, height: iconSize)
+                label.frame.origin.x = 10
+                label.frame.size.width = b.width - 20
+            }
         } else {
-            let icon = (64 * s).rounded()
-            iconLayer.frame = CGRect(x: (b.width - icon) / 2, y: ((b.height - icon) / 2 + 10 * s).rounded(), width: icon, height: icon)
-            label.frame = CGRect(x: 6, y: (10 * s).rounded(), width: b.width - 12, height: 15)
-            label.alignmentMode = .center
+            // Icons only; the selected window's title is shown under the grid.
+            label.isHidden = true
+            thumbLayer.isHidden = true
+            let icon = CGRect(x: ((b.width - iconSize) / 2).rounded(), y: ((b.height - iconSize) / 2).rounded(),
+                              width: iconSize, height: iconSize)
+            iconLayer.frame = icon
+            let badgeSize = (iconSize * 0.36).rounded()
+            badgeLayer.frame = CGRect(x: icon.maxX - badgeSize * 0.8, y: icon.minY - badgeSize * 0.2,
+                                      width: badgeSize, height: badgeSize)
         }
     }
 }

@@ -21,12 +21,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if AXIsProcessTrustedWithOptions(prompt) {
             start()
         } else {
-            // Wait until the user grants Accessibility in System Settings.
+            // Until the user grants Accessibility, the native ⌘Tab keeps working — say so in the menu bar.
+            setWaitingForPermission(true)
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
                 guard AXIsProcessTrusted() else { return }
                 timer.invalidate()
-                MainActor.assumeIsolated { self?.start() }
+                // Right after the permission is granted, other apps may still refuse for a moment.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    MainActor.assumeIsolated {
+                        self?.setWaitingForPermission(false)
+                        self?.start()
+                    }
+                }
             }
+        }
+    }
+
+    private var waitingForPermission = false
+
+    private func setWaitingForPermission(_ waiting: Bool) {
+        waitingForPermission = waiting
+        let symbol = waiting ? "exclamationmark.triangle" : "rectangle.stack"
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "cTab")
+    }
+
+    @objc private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -43,6 +64,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+
+        if waitingForPermission {
+            let grant = NSMenuItem(title: "Allow Accessibility Access… (⌘Tab is not active yet)",
+                                   action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            grant.target = self
+            menu.addItem(grant)
+            menu.addItem(.separator())
+        }
 
         let previews = NSMenuItem(title: "Show Window Previews", action: #selector(togglePreviews), keyEquivalent: "")
         previews.target = self

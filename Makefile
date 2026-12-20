@@ -8,6 +8,9 @@
 #   NOTARY_ARGS  notarytool credentials, default: a keychain profile named "ctab-notary"
 #                (create once: xcrun notarytool store-credentials ctab-notary)
 
+# Personal settings (e.g. SIGN_ID for a stable local signature) go in local.mk, which git ignores.
+-include local.mk
+
 APP         := cTab
 BUNDLE_ID   ?= io.github.rf5d.cTab
 VERSION     ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0.0)
@@ -22,7 +25,7 @@ ZIP    := $(DIST)/$(APP)-$(VERSION).zip
 ifeq ($(SIGN_ID),-)
 SIGN_FLAGS :=
 else
-SIGN_FLAGS := --options runtime --timestamp
+SIGN_FLAGS := --options runtime
 endif
 
 ifeq ($(VERSION),)
@@ -57,6 +60,7 @@ run: app
 
 release: app
 	@test "$(SIGN_ID)" != "-" || (echo "Set SIGN_ID to your Developer ID Application identity"; exit 1)
+	codesign --force --options runtime --timestamp --sign "$(SIGN_ID)" $(BUNDLE)
 	ditto -c -k --keepParent $(BUNDLE) $(ZIP)
 	xcrun notarytool submit $(ZIP) $(NOTARY_ARGS) --wait
 	xcrun stapler staple $(BUNDLE)

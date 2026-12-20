@@ -79,6 +79,18 @@ final class WindowTracker: NSObject {
             appUsed[pid] = t
         }
         if let front = NSWorkspace.shared.frontmostApplication { appUsed[front.processIdentifier] = tick() }
+
+        // Apps that didn't answer Accessibility yet (just launched, or permission granted a moment
+        // ago) get picked up later. Cheap: only apps we aren't watching are touched.
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+            MainActor.assumeIsolated { WindowTracker.shared.watchMissing() }
+        }
+    }
+
+    private func watchMissing() {
+        for app in NSWorkspace.shared.runningApplications where observers[app.processIdentifier] == nil {
+            watch(app)
+        }
     }
 
     // MARK: Queries
@@ -151,6 +163,8 @@ final class WindowTracker: NSObject {
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let pid = app.processIdentifier
         appUsed[pid] = tick()
+        // Self-heal: start watching an app we missed, or pick up windows we didn't see.
+        if observers[pid] == nil { watch(app) } else { scan(pid) }
         if let focused: AXUIElement = AXUIElementCreateApplication(pid).get(kAXFocusedWindowAttribute),
            let w = add(focused, pid: pid) {
             touch(w)

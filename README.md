@@ -43,7 +43,13 @@ Requires macOS 13+ and Xcode or the Command Line Tools (`xcode-select --install`
 make run        # build a universal cTab.app into dist/ and launch it
 ```
 
-Local builds are ad-hoc signed. macOS ties the Accessibility permission to the signature, so after rebuilding you may need to remove cTab from the Accessibility list and add it again.
+Local builds are ad-hoc signed by default. macOS ties the Accessibility permission to the signature, so after each rebuild the old permission silently stops working (cTab shows ⚠︎ in the menu bar and the native ⌘Tab takes over). Either reset it with `tccutil reset Accessibility io.github.rf5d.cTab` and allow it again, or sign local builds with a stable certificate: put
+
+```make
+SIGN_ID = Apple Development: Your Name (XXXXXXXXXX)
+```
+
+into a `local.mk` file next to the `Makefile` (any identity from `security find-identity -v -p codesigning` works, including a self-signed one made in Keychain Access). Then the permission survives rebuilds.
 
 ### Releases
 
