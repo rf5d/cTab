@@ -76,7 +76,8 @@ final class Switcher {
     /// Counts openings, so late work can tell that its switcher is long gone.
     private var session = 0
     private var releaseTimer: Timer?
-    private var lastTabInTap: CFTimeInterval = 0
+    private var lastTab: (time: CFTimeInterval, fromTap: Bool) = (0, false)
+    private var mouseAtOpening = CGPoint.zero
     private var apps: [pid_t: (name: String, icon: CGImage?)] = [:]
     private var thumbs: [CGWindowID: CGImage] = [:]
 
@@ -118,11 +119,19 @@ final class Switcher {
     func hotKeyPressed(backward: Bool) {
         if !isActive {
             begin(backward: backward)
-        } else if CACurrentMediaTime() - lastTabInTap > 0.015 {
+        } else {
             // While open, Tab normally arrives through the event tap. macOS hides keys from taps
             // while a password field has focus, though; hot keys still work there.
-            move(backward ? -1 : 1)
+            tab(backward: backward, fromTap: false)
         }
+    }
+
+    /// One more Tab while open. If the same press arrives both ways, only the first one counts.
+    private func tab(backward: Bool, fromTap: Bool) {
+        let now = CACurrentMediaTime()
+        if fromTap != lastTab.fromTap && now - lastTab.time < 0.015 { return }
+        lastTab = (now, fromTap)
+        move(backward ? -1 : 1)
     }
 
     /// Everything else, from the event tap, only while open. Returns true to swallow the event.
@@ -134,9 +143,7 @@ final class Switcher {
             return false
         case .keyDown:
             switch keyCode {
-            case kVK_Tab:
-                lastTabInTap = CACurrentMediaTime()
-                move(flags.contains(.maskShift) ? -1 : 1)
+            case kVK_Tab: tab(backward: flags.contains(.maskShift), fromTap: true)
             case kVK_Escape: end(commit: false)
             case kVK_Return, kVK_ANSI_KeypadEnter: end(commit: true)
             case kVK_LeftArrow: move(-1)
@@ -153,13 +160,17 @@ final class Switcher {
 
     // MARK: State machine
 
-    private var isCommandDown: Bool { CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) }
+    private var isCommandDown: Bool {
+        CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand)
+            || CGEventSource.flagsState(.hidSystemState).contains(.maskCommand)
+    }
 
     private func begin(backward: Bool) {
         items = WindowTracker.shared.snapshot()
         guard !items.isEmpty else { return }
         isActive = true
         session += 1
+        lastTab = (CACurrentMediaTime(), false)
         HotKey.setTapEnabled(true)
 
         // Item 0 is normally the window you are in, so start on the next one — like Windows.
@@ -192,6 +203,7 @@ final class Switcher {
     private func present() {
         guard isActive, !isShown, layout() else { return }
         isShown = true
+        mouseAtOpening = NSEvent.mouseLocation
         highlight()
         panel.orderFrontRegardless()
         if previewsEnabled { captureThumbnails() }
@@ -277,7 +289,9 @@ final class Switcher {
     // MARK: Mouse
 
     func hover(at point: CGPoint) {
-        guard isShown, let i = index(at: point) else { return }
+        // The panel often opens right under the pointer: that alone must not change the selection.
+        let mouse = NSEvent.mouseLocation
+        guard isShown, hypot(mouse.x - mouseAtOpening.x, mouse.y - mouseAtOpening.y) > 4, let i = index(at: point) else { return }
         select(i)
     }
 

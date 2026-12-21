@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// True while cTab owns ⌘Tab; false while it waits for permission and the system switcher works as usual.
     private var isRunning = false
     private var permissionTimer: Timer?
+    private var activity: NSObjectProtocol?
 
     /// macOS 27.3 moved window managers and the like out of the Accessibility page.
     private var permissionPage: String {
@@ -18,6 +19,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // cTab is idle until ⌘Tab, which is just what App Nap looks for; a napping app would miss the moment.
+        // This costs nothing while idle and lets the Mac sleep as usual.
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                         reason: "Respond to ⌘Tab at once")
+
         // A hung app must never stall the switcher.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
 

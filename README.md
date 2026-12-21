@@ -1,3 +1,5 @@
+<img src="Resources/AppIcon.svg" width="128" alt="">
+
 # cTab — Windows-style Alt+Tab for macOS
 
 macOS's ⌘Tab switches between *apps*; cTab makes it switch between *windows*, in most-recently-used order, the way Alt+Tab works on Windows:

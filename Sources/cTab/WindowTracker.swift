@@ -141,6 +141,8 @@ final class WindowTracker: NSObject {
             for id in windows.keys.filter({ !existing.contains($0) }) { remove(id) }
         }
 
+        noteFrontWindow()
+
         var result: [(used: UInt64, id: UInt32, item: SwitchItem)] = []
         var hasWindow = Set<pid_t>()
         for w in windows.values where onScreen.contains(w.id) || w.minimized || apps[w.pid]?.app.isHidden == true {
@@ -252,6 +254,18 @@ final class WindowTracker: NSObject {
     }
 
     // MARK: Internals
+
+    /// Makes sure the window the user is in comes first, even if its app never reported the focus change.
+    /// Otherwise ⌘Tab could "switch" to the very same window and seem to do nothing.
+    private func noteFrontWindow() {
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        for d in windowList(.optionOnScreenOnly) { // front to back
+            guard d[kCGWindowLayer] as? Int == 0, d[kCGWindowOwnerPID] as? pid_t == front,
+                  let id = d[kCGWindowNumber] as? CGWindowID, let w = windows[id] else { continue }
+            if windows.values.contains(where: { $0.used > w.used }) { touch(w) }
+            return
+        }
+    }
 
     private func windowList(_ option: CGWindowListOption) -> [NSDictionary] {
         CGWindowListCopyWindowInfo([option, .excludeDesktopElements], kCGNullWindowID) as? [NSDictionary] ?? []

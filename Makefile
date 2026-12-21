@@ -34,7 +34,7 @@ SWIFT_BUILD := swift build -c release -Xswiftc -Osize
 
 app:
 	rm -rf $(BUNDLE)
-	mkdir -p $(BUNDLE)/Contents/MacOS
+	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	@# One build folder per architecture, so the builds never overwrite each other.
 	set -e; for arch in $(ARCHS); do \
 		build="$(SWIFT_BUILD) --triple $$arch-apple-macosx$(MIN_MACOS) --scratch-path .build/$$arch"; \
@@ -46,6 +46,7 @@ app:
 	strip -STx $(BINARY)
 	sed -e 's/__BUNDLE_ID__/$(BUNDLE_ID)/' -e 's/__VERSION__/$(VERSION)/' -e 's/__BUILD__/$(BUILD)/' \
 		-e 's/__MIN_MACOS__/$(MIN_MACOS)/' Resources/Info.plist > $(BUNDLE)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(BUNDLE)/Contents/Resources/
 	codesign --force --options runtime --sign "$(SIGN_ID)" $(BUNDLE)
 	@ls -l $(BINARY)
 

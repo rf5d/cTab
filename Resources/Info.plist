@@ -12,6 +12,8 @@
 	<string>cTab</string>
 	<key>CFBundleExecutable</key>
 	<string>cTab</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

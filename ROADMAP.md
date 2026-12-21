@@ -11,7 +11,7 @@
   - [ ] taking the permission away while cTab runs gives the native ⌘Tab back
   - [ ] granting the permission from scratch on macOS 27.3
 - [x] Final bundle ID: `io.github.rf5d.cTab` — it must not change after release, macOS ties the permission to it
-- [ ] App icon
+- [x] App icon
 - [ ] Developer ID certificate and App Store Connect API key added to the repository secrets
 - [ ] Tag `v0.1.0` and check the signed, notarized build from GitHub Releases on a clean Mac
 
