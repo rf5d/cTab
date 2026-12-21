@@ -8,6 +8,15 @@ extension AXUIElement {
         return value as? T
     }
 
+    /// Several attributes in one round trip to the app. Missing ones come back as error placeholders,
+    /// which fail the caller's `as?` cast. nil if the app didn't answer.
+    func get(_ attributes: [String]) -> [Any]? {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(self, attributes as CFArray, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let result = values as? [Any], result.count == attributes.count else { return nil }
+        return result
+    }
+
     func set(_ attribute: String, _ value: CFTypeRef) {
         AXUIElementSetAttributeValue(self, attribute as CFString, value)
     }

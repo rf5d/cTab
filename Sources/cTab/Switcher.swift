@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The switcher panel and its keyboard state machine. The panel and its cell layers are
 // created once and reused; showing the switcher only re-lays out existing layers.
-import Cocoa
+import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
 
 enum Defaults {
@@ -45,7 +46,7 @@ final class Switcher {
     var previewsEnabled = UserDefaults.standard.bool(forKey: Defaults.previews) {
         didSet {
             UserDefaults.standard.set(previewsEnabled, forKey: Defaults.previews)
-            if !previewsEnabled { thumbs.removeAll() }
+            if !previewsEnabled { dropThumbnails() }
         }
     }
 
@@ -55,6 +56,10 @@ final class Switcher {
     private let clip = CALayer()      // the visible part of the grid
     private let content = CALayer()   // all cells; moved up and down inside `clip` to scroll
     private let titleLayer = CATextLayer()
+    private static let titleStyle: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white]
+    private static let appStyle: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor(white: 1, alpha: 0.55)]
     private var cells: [Cell] = []
     private var items: [SwitchItem] = []
     private var selection = 0
@@ -63,9 +68,15 @@ final class Switcher {
     private var visibleRows = 1
     private var firstRow = 0
     private var cellHeight: CGFloat = 0
+    private var scrolled: CGFloat = 0
     private var cellScale: CGFloat = 1
     private var scale: CGFloat = 2
     private var pendingShow: DispatchWorkItem?
+    private var isShown = false
+    /// Counts openings, so late work can tell that its switcher is long gone.
+    private var session = 0
+    private var releaseTimer: Timer?
+    private var lastTabInTap: CFTimeInterval = 0
     private var apps: [pid_t: (name: String, icon: CGImage?)] = [:]
     private var thumbs: [CGWindowID: CGImage] = [:]
 
@@ -76,6 +87,7 @@ final class Switcher {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.appearance = NSAppearance(named: .vibrantDark)
 
@@ -100,75 +112,138 @@ final class Switcher {
         canvas.layer?.addSublayer(titleLayer)
     }
 
-    // MARK: Keyboard (called from the event tap; returns true to swallow the event)
+    // MARK: Keyboard
 
-    func handle(_ type: CGEventType, keyCode: Int64, flags: CGEventFlags) -> Bool {
-        let command = flags.contains(.maskCommand)
+    /// ⌘Tab or ⌘⇧Tab as a registered hot key: opens the switcher.
+    func hotKeyPressed(backward: Bool) {
+        if !isActive {
+            begin(backward: backward)
+        } else if CACurrentMediaTime() - lastTabInTap > 0.015 {
+            // While open, Tab normally arrives through the event tap. macOS hides keys from taps
+            // while a password field has focus, though; hot keys still work there.
+            move(backward ? -1 : 1)
+        }
+    }
+
+    /// Everything else, from the event tap, only while open. Returns true to swallow the event.
+    func handle(_ type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
+        guard isActive else { return false }
         switch type {
         case .flagsChanged:
-            if isActive && !command { end(commit: true) } // ⌘ released: switch
+            if !flags.contains(.maskCommand) { end(commit: true) } // ⌘ released: switch
             return false
         case .keyDown:
-            if keyCode == 48 && command { // Tab
-                let back = flags.contains(.maskShift)
-                if isActive { move(back ? -1 : 1) } else { begin(backward: back) }
-                return true
-            }
-            guard isActive else { return false }
             switch keyCode {
-            case 53: end(commit: false)     // Esc
-            case 36, 76: end(commit: true)  // Return, Enter
-            case 123: move(-1)              // ←
-            case 124: move(1)               // →
-            case 126: move(-columns)        // ↑
-            case 125: move(columns)         // ↓
+            case kVK_Tab:
+                lastTabInTap = CACurrentMediaTime()
+                move(flags.contains(.maskShift) ? -1 : 1)
+            case kVK_Escape: end(commit: false)
+            case kVK_Return, kVK_ANSI_KeypadEnter: end(commit: true)
+            case kVK_LeftArrow: move(-1)
+            case kVK_RightArrow: move(1)
+            case kVK_UpArrow: moveRow(-1)
+            case kVK_DownArrow: moveRow(1)
             default: break
             }
             return true
-        case .keyUp:
-            return isActive || (keyCode == 48 && command)
         default:
-            return false
+            return true
         }
     }
 
     // MARK: State machine
 
+    private var isCommandDown: Bool { CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) }
+
     private func begin(backward: Bool) {
         items = WindowTracker.shared.snapshot()
         guard !items.isEmpty else { return }
         isActive = true
-        // Item 0 is normally where you are now, so start on the next one — like Windows.
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let first = items[0].pid == frontPID ? 1 : 0
+        session += 1
+        HotKey.setTapEnabled(true)
+
+        // Item 0 is normally the window you are in, so start on the next one — like Windows.
+        // Not if you have just minimized it, or if the front app has no windows at all.
+        var first = items[0].pid == NSWorkspace.shared.frontmostApplication?.processIdentifier ? 1 : 0
+        if case .window(let w) = items[0], w.minimized { first = 0 }
         selection = backward ? items.count - 1 : min(first, items.count - 1)
+
+        // ⌘ may already be up: a quick tap can end before the event tap is on.
+        guard isCommandDown else { return end(commit: true) }
+        // And should its release ever slip past the tap, don't leave the switcher hanging.
+        let timer = Timer(timeInterval: 0.1, repeats: true) { _ in
+            MainActor.assumeIsolated { Switcher.shared.checkRelease() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        releaseTimer = timer
+
         // A quick ⌘Tab switches without the panel ever flashing on screen.
         let work = DispatchWorkItem { MainActor.assumeIsolated { Switcher.shared.present() } }
         pendingShow = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
     }
 
+    private func checkRelease() {
+        if isActive && !isCommandDown { end(commit: true) }
+    }
+
     private func present() {
-        guard isActive else { return }
-        layout()
+        guard isActive, !isShown, layout() else { return }
+        isShown = true
+        highlight()
         panel.orderFrontRegardless()
         if previewsEnabled { captureThumbnails() }
+        // Titles that changed since last time are read only now, when someone is looking, and after
+        // the panel is up, so that a slow app can't delay it.
+        let shown = session
+        DispatchQueue.main.async { MainActor.assumeIsolated { Switcher.shared.refreshTitles(shown) } }
+    }
+
+    private func refreshTitles(_ shown: Int) {
+        guard isShown, session == shown, WindowTracker.shared.refreshTitles(items) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in items.indices { configure(i) }
+        CATransaction.commit()
+        highlight()
     }
 
     private func move(_ delta: Int) {
         let n = items.count
         guard n > 0 else { return }
-        selection = ((selection + delta) % n + n) % n
-        highlight()
+        select(((selection + delta) % n + n) % n)
+    }
+
+    /// Up or down one row in the same column, wrapping around; a short last row takes its last tile.
+    private func moveRow(_ delta: Int) {
+        if !isShown { present() } // the grid's shape isn't known before that
+        guard isShown else { return }
+        let row = (selection / columns + delta + rows) % rows
+        select(min(row * columns + selection % columns, items.count - 1))
+    }
+
+    private func select(_ i: Int) {
+        guard i != selection else { return }
+        selection = i
+        if isShown { highlight() }
+    }
+
+    func cancel() {
+        if isActive { end(commit: false) }
     }
 
     private func end(commit: Bool) {
         isActive = false
+        isShown = false
+        HotKey.setTapEnabled(false)
+        releaseTimer?.invalidate()
+        releaseTimer = nil
         pendingShow?.cancel()
         pendingShow = nil
         panel.orderOut(nil)
         if commit, items.indices.contains(selection) { activate(items[selection]) }
         items = []
+        if previewsEnabled { scheduleThumbnailCleanup() }
     }
 
     private func activate(_ item: SwitchItem) {
@@ -192,20 +267,27 @@ final class Switcher {
     // MARK: Mouse
 
     func hover(at point: CGPoint) {
-        guard isActive, let i = index(at: point), i != selection else { return }
-        selection = i
-        highlight()
+        guard isShown, let i = index(at: point) else { return }
+        select(i)
     }
 
     func click(at point: CGPoint) {
-        guard isActive, let i = index(at: point) else { return }
+        guard isShown, let i = index(at: point) else { return }
         selection = i
         end(commit: true)
     }
 
-    func scroll(rows delta: Int) {
-        guard isActive, rows > visibleRows else { return }
-        move(delta * columns)
+    /// Scrolls by whole rows: one per wheel notch, or per row's height of finger travel on a trackpad.
+    func scroll(by delta: CGFloat, precise: Bool) {
+        guard isShown, rows > visibleRows, delta != 0 else { return }
+        var steps = delta > 0 ? 1 : -1
+        if precise {
+            scrolled += delta
+            steps = Int(scrolled / cellHeight)
+            scrolled -= CGFloat(steps) * cellHeight
+        }
+        let row = min(max(selection / columns - steps, 0), rows - 1)
+        select(min(row * columns + selection % columns, items.count - 1))
     }
 
     private func index(at point: CGPoint) -> Int? {
@@ -216,11 +298,12 @@ final class Switcher {
 
     // MARK: Drawing
 
-    private func layout() {
+    /// Sizes the panel and fills the tiles. Returns false if there is no screen to show them on.
+    private func layout() -> Bool {
         let m = previewsEnabled ? Metrics.previews : Metrics.icons
         let pad = Metrics.pad, footer = Metrics.footer
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-            ?? NSScreen.main ?? NSScreen.screens[0]
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main else { return false }
         let area = screen.visibleFrame
         scale = screen.backingScaleFactor
         let n = items.count
@@ -243,6 +326,7 @@ final class Switcher {
         cellHeight = cell.height
         visibleRows = min(rows, max(1, Int(maxHeight / cell.height)))
         firstRow = 0
+        scrolled = 0
 
         let gridSize = CGSize(width: CGFloat(columns) * cell.width, height: CGFloat(visibleRows) * cell.height)
         // Never narrower than a readable title.
@@ -272,7 +356,7 @@ final class Switcher {
             configure(i)
         }
         CATransaction.commit()
-        highlight()
+        return true
     }
 
     private func describe(_ i: Int) -> (title: String, app: String, badge: Badge?) {
@@ -310,11 +394,9 @@ final class Switcher {
         // The selected window's title, large, under the grid; the app name dimmer after it.
         if items.indices.contains(selection) {
             let d = describe(selection)
-            let text = NSMutableAttributedString(string: d.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white])
+            let text = NSMutableAttributedString(string: d.title, attributes: Self.titleStyle)
             if d.app != d.title {
-                text.append(NSAttributedString(string: "  —  " + d.app, attributes: [
-                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor(white: 1, alpha: 0.55)]))
+                text.append(NSAttributedString(string: "  —  " + d.app, attributes: Self.appStyle))
             }
             titleLayer.string = text
         }
@@ -324,39 +406,60 @@ final class Switcher {
     // MARK: Caches
 
     /// Pre-renders an app's icon when it launches, so showing the switcher costs nothing.
-    func warm(_ app: NSRunningApplication) { _ = appInfo(app.processIdentifier, app) }
+    func warm(_ app: NSRunningApplication) {
+        autoreleasepool {
+            var icon: CGImage?
+            if let image = app.icon { icon = renderIcon(image) }
+            apps[app.processIdentifier] = (name: app.localizedName ?? "", icon: icon)
+        }
+    }
 
     func forget(pid: pid_t) { apps[pid] = nil }
     func forget(windowID: CGWindowID) { thumbs[windowID] = nil }
 
-    private func appInfo(_ pid: pid_t, _ known: NSRunningApplication? = nil) -> (name: String, icon: CGImage?) {
-        if let cached = apps[pid] { return cached }
-        let app = known ?? NSRunningApplication(processIdentifier: pid)
-        var rect = NSRect(x: 0, y: 0, width: 128, height: 128)
-        let info = (name: app?.localizedName ?? "", icon: app?.icon?.cgImage(forProposedRect: &rect, context: nil, hints: nil))
-        apps[pid] = info
-        return info
+    private func appInfo(_ pid: pid_t) -> (name: String, icon: CGImage?) {
+        apps[pid] ?? (name: "", icon: nil)
+    }
+
+    /// One small bitmap per app (64 KB) instead of the icon's full set of sizes.
+    private func renderIcon(_ image: NSImage) -> CGImage? {
+        let pixels = 128
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.interpolationQuality = .high
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero, operation: .copy, fraction: 1)
+        return context.makeImage()
     }
 
     /// Window previews (optional, macOS 14+, needs Screen Recording permission). Cached images
     /// are shown at once; fresh ones replace them as they arrive.
     private func captureThumbnails() {
-        guard #available(macOS 14.0, *) else { return }
-        let wanted = Set(items.compactMap(\.windowID))
+        guard #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() else { return }
+        let wanted = items.compactMap(\.windowID)
+        let shown = session
         let box = CGSize(width: (Metrics.previews.cell.width * cellScale - 16) * scale,
-                         height: (Metrics.previews.cell.height * cellScale - 38) * scale)
+                         height: (Metrics.previews.cell.height * cellScale - 40) * scale)
         Task { @MainActor in
             guard let shareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
-            for window in shareable.windows where wanted.contains(window.windowID) {
-                let k = min(box.width / max(window.frame.width, 1), box.height / max(window.frame.height, 1))
+            let windows = Dictionary(shareable.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+            for id in wanted {
+                guard isShown, session == shown else { return } // closed meanwhile: don't waste work
+                guard let window = windows[id] else { continue }
+                let k = min(box.width / max(window.frame.width, 1), box.height / max(window.frame.height, 1), scale)
                 let config = SCStreamConfiguration()
                 config.width = max(1, Int(window.frame.width * k))
                 config.height = max(1, Int(window.frame.height * k))
                 config.showsCursor = false
                 guard let image = try? await SCScreenshotManager.captureImage(
                     contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config) else { continue }
-                thumbs[window.windowID] = image
-                if isActive, let i = items.firstIndex(where: { $0.windowID == window.windowID }) {
+                guard isShown, session == shown else { return }
+                thumbs[id] = image
+                if let i = items.firstIndex(where: { $0.windowID == id }) {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     configure(i)
@@ -364,6 +467,23 @@ final class Switcher {
                 }
             }
         }
+    }
+
+    /// Previews are the one thing here that takes real memory. Keep them for a minute of back and forth,
+    /// then only those of minimized windows, which can't be captured again.
+    private func scheduleThumbnailCleanup() {
+        let closed = session
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+            MainActor.assumeIsolated {
+                let switcher = Switcher.shared
+                if !switcher.isActive, switcher.session == closed { switcher.dropThumbnails(keepMinimized: true) }
+            }
+        }
+    }
+
+    private func dropThumbnails(keepMinimized: Bool = false) {
+        thumbs = keepMinimized ? thumbs.filter { WindowTracker.shared.isMinimized($0.key) } : [:]
+        cells.forEach { $0.dropThumbnail() }
     }
 }
 
@@ -380,8 +500,7 @@ private final class Canvas: NSView {
     override func mouseDown(with event: NSEvent) { Switcher.shared.click(at: convert(event.locationInWindow, from: nil)) }
 
     override func scrollWheel(with event: NSEvent) {
-        guard abs(event.scrollingDeltaY) >= 1 else { return }
-        Switcher.shared.scroll(rows: event.scrollingDeltaY > 0 ? -1 : 1)
+        Switcher.shared.scroll(by: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
     }
 }
 
@@ -395,6 +514,7 @@ private final class Cell: CALayer {
 
     var isSelected = false {
         didSet {
+            guard isSelected != oldValue else { return }
             backgroundColor = isSelected ? Cell.selectedFill : nil
             borderWidth = isSelected ? 1 : 0
         }
@@ -420,6 +540,8 @@ private final class Cell: CALayer {
 
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    func dropThumbnail() { thumbLayer.contents = nil }
 
     func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, badge: CGImage?,
                    iconSize: CGFloat, scale: CGFloat) {
