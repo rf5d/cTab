@@ -39,12 +39,19 @@ enum SwitchItem {
     case window(TrackedWindow)
     /// An app whose windows are all on other Spaces (including full-screen apps).
     case app(NSRunningApplication)
+    /// An app that keeps running with all its windows closed.
+    case background(NSRunningApplication)
 
     var pid: pid_t {
         switch self {
         case .window(let w): return w.pid
-        case .app(let a): return a.processIdentifier
+        case .app(let a), .background(let a): return a.processIdentifier
         }
+    }
+
+    var isBackground: Bool {
+        if case .background = self { return true }
+        return false
     }
 
     var windowID: CGWindowID? {
@@ -80,6 +87,8 @@ final class WindowTracker: NSObject {
     private var apps: [pid_t: TrackedApp] = [:]
     private var clock: UInt64 = 0
     private var isRunning = false
+    /// Apps that didn't answer when asked about their windows, and will be asked again.
+    private var retrying = Set<pid_t>()
 
     func start() {
         guard !isRunning else { return }
@@ -109,7 +118,7 @@ final class WindowTracker: NSObject {
 
     // MARK: Queries
 
-    /// Everything to show in the switcher, most recently used first.
+    /// Everything to show in the switcher, most recently used first; apps without windows at the end.
     func snapshot() -> [SwitchItem] {
         var existing = Set<CGWindowID>()
         var onScreen = Set<CGWindowID>()
@@ -133,12 +142,12 @@ final class WindowTracker: NSObject {
         }
 
         var result: [(used: UInt64, id: UInt32, item: SwitchItem)] = []
-        var hasWindowHere = Set<pid_t>()
+        var hasWindow = Set<pid_t>()
         for w in windows.values where onScreen.contains(w.id) || w.minimized || apps[w.pid]?.app.isHidden == true {
             result.append((w.used, w.id, .window(w)))
-            hasWindowHere.insert(w.pid)
+            hasWindow.insert(w.pid)
         }
-        offScreen = offScreen.filter { !hasWindowHere.contains($0.key) }
+        offScreen = offScreen.filter { !hasWindow.contains($0.key) }
         if !offScreen.isEmpty {
             let visible = visibleSpaces()
             for (pid, ids) in offScreen {
@@ -146,10 +155,16 @@ final class WindowTracker: NSObject {
                 // If macOS won't say which Spaces are showing, better one tile too many than an app out of reach.
                 if let visible, !ids.contains(where: { isOnOtherSpace($0, visible: visible) }) { continue }
                 result.append((app.used, UInt32(pid), .app(app.app)))
+                hasWindow.insert(pid)
             }
         }
+        // Finder never quits, so it would always be here.
+        let background = apps.filter { pid, app in
+            !hasWindow.contains(pid) && app.app.activationPolicy == .regular && app.app.bundleIdentifier != "com.apple.finder"
+        }.map { pid, app in (used: app.used, id: UInt32(pid), item: SwitchItem.background(app.app)) }
+
         // The id settles ties between windows that haven't been used yet, so they don't change places every time.
-        return result.sorted { ($0.used, $0.id) > ($1.used, $1.id) }.map(\.item)
+        return [result, background].flatMap { $0.sorted { ($0.used, $0.id) > ($1.used, $1.id) }.map(\.item) }
     }
 
     /// Re-reads titles that have changed. Returns whether any did. An app that doesn't answer is asked once.
@@ -281,19 +296,56 @@ final class WindowTracker: NSObject {
         Switcher.shared.forget(pid: pid)
     }
 
-    private func scan(_ pid: pid_t) {
-        guard let list: [AXUIElement] = AXUIElementCreateApplication(pid).get(kAXWindowsAttribute) else { return }
-        for w in list { add(w, pid: pid) }
+    /// Picks up the app's windows we don't know yet. An app that has been idle for long can be too slow
+    /// to answer the first time, so it is asked again a few times, less and less often.
+    private func scan(_ pid: pid_t, attempt: Int = 0) {
+        guard apps[pid] != nil else { return }
+        if let list: [AXUIElement] = AXUIElementCreateApplication(pid).get(kAXWindowsAttribute) {
+            var answered = true
+            for w in list where add(w, pid: pid) == nil && !isAnswering(w) {
+                answered = false
+                break
+            }
+            if answered { return }
+        }
+        guard attempt < 5, retrying.insert(pid).inserted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(1 << attempt)) {
+            MainActor.assumeIsolated {
+                let tracker = WindowTracker.shared
+                tracker.retrying.remove(pid)
+                tracker.scan(pid, attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// Tells a window we don't want from one whose app didn't answer.
+    private func isAnswering(_ element: AXUIElement) -> Bool {
+        let role: String? = element.get(kAXRoleAttribute)
+        return role != nil
+    }
+
+    /// Whether a window is one to switch to. Apps that draw their own windows often leave the subrole out
+    /// or make one up: there, a title and a reasonable size tell a real window from a tooltip or a popup.
+    private func isSwitchable(role: String?, subrole: String?, title: String, size: CGSize) -> Bool {
+        guard role == kAXWindowRole else { return false }
+        switch subrole {
+        case kAXStandardWindowSubrole, kAXDialogSubrole: return true
+        case kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole, kAXSystemDialogSubrole: return false
+        default: return !title.isEmpty && size.width >= 100 && size.height >= 50
+        }
     }
 
     @discardableResult
     private func add(_ element: AXUIElement, pid: pid_t) -> TrackedWindow? {
         guard let observer = apps[pid]?.observer, let id = windowID(of: element) else { return nil }
         if let known = windows[id] { return known }
-        guard let v = element.get([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXMinimizedAttribute]),
-              v[0] as? String == kAXWindowRole,
-              let subrole = v[1] as? String, subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole else { return nil }
-        let w = TrackedWindow(element: element, id: id, pid: pid, title: v[2] as? String ?? "", minimized: v[3] as? Bool ?? false)
+        guard let v = element.get([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXMinimizedAttribute, kAXSizeAttribute])
+        else { return nil }
+        let title = v[2] as? String ?? ""
+        var size = CGSize.zero
+        if CFGetTypeID(v[4] as CFTypeRef) == AXValueGetTypeID() { AXValueGetValue(v[4] as! AXValue, .cgSize, &size) }
+        guard isSwitchable(role: v[0] as? String, subrole: v[1] as? String, title: title, size: size) else { return nil }
+        let w = TrackedWindow(element: element, id: id, pid: pid, title: title, minimized: v[3] as? Bool ?? false)
         windows[id] = w
         for n in windowNotifications {
             AXObserverAddNotification(observer, element, n as CFString, UnsafeMutableRawPointer(bitPattern: UInt(id)))

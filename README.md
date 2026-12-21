@@ -5,7 +5,7 @@ macOS's ⌘Tab switches between *apps*; cTab makes it switch between *windows*, 
 - every window gets its own tile — three browser windows are three tiles;
 - a quick ⌘Tab jumps back to the previous **window**, even within the same app;
 - minimized and hidden windows are listed and restored when you pick them;
-- apps with no open windows are not listed.
+- apps that keep running with all their windows closed wait at the end of the list, dimmed; picking one reopens its window, like a click in the Dock.
 
 cTab is tiny and fast: native Swift + AppKit, no dependencies, a few hundred KB. It keeps the window list up to date from system events, without polling, so the switcher has nothing to wait for. And while the switcher is closed, cTab sees none of your typing: it only owns ⌘Tab and ⌘⇧Tab.
 

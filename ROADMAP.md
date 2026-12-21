@@ -6,7 +6,7 @@
   - [ ] ⌘Tab while a password field has focus (handled with registered hot keys, which should work there)
   - [ ] full-screen apps show up as an app tile and switching takes you to their Space
   - [ ] minimized windows and apps hidden with ⌘H are restored when picked
-  - [ ] no stray app tiles for apps whose windows are all closed
+  - [ ] apps whose windows are all closed are dimmed, at the end, and reopen their window when picked
   - [ ] quitting from the menu gives the native ⌘Tab back immediately
   - [ ] taking the permission away while cTab runs gives the native ⌘Tab back
   - [ ] granting the permission from scratch on macOS 27.3

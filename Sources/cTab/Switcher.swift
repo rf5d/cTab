@@ -166,7 +166,9 @@ final class Switcher {
         // Not if you have just minimized it, or if the front app has no windows at all.
         var first = items[0].pid == NSWorkspace.shared.frontmostApplication?.processIdentifier ? 1 : 0
         if case .window(let w) = items[0], w.minimized { first = 0 }
-        selection = backward ? items.count - 1 : min(first, items.count - 1)
+        // And a quick ⌘Tab only ever goes to a window: apps without one take a deliberate choice.
+        let last = items.lastIndex { !$0.isBackground } ?? items.count - 1
+        selection = backward ? last : min(first, last)
 
         // ⌘ may already be up: a quick tap can end before the event tap is on.
         guard isCommandDown else { return end(commit: true) }
@@ -260,6 +262,14 @@ final class Switcher {
             // macOS moves to the app's Space by itself.
             AXUIElementCreateApplication(app.processIdentifier).set(kAXFrontmostAttribute, kCFBooleanTrue)
             app.activate(options: [])
+            WindowTracker.shared.touch(app: app.processIdentifier)
+        case .background(let app):
+            // Like a click in the Dock: the app gets to reopen its window.
+            if let url = app.bundleURL {
+                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+            } else {
+                app.activate(options: [])
+            }
             WindowTracker.shared.touch(app: app.processIdentifier)
         }
     }
@@ -367,6 +377,8 @@ final class Switcher {
             return (w.title.isEmpty ? app : w.title, app, w.minimized ? .minimized : nil)
         case .app:
             return (app, "Other desktop", .otherSpace)
+        case .background:
+            return (app, "No open windows", nil)
         }
     }
 
@@ -375,7 +387,7 @@ final class Switcher {
         let m = previewsEnabled ? Metrics.previews : Metrics.icons
         cells[i].configure(title: d.title, icon: appInfo(items[i].pid).icon,
                            thumb: previewsEnabled ? items[i].windowID.flatMap { thumbs[$0] } : nil,
-                           previews: previewsEnabled, badge: d.badge.flatMap { Badge.images[$0] },
+                           previews: previewsEnabled, badge: d.badge.flatMap { Badge.images[$0] }, dimmed: items[i].isBackground,
                            iconSize: (m.icon * cellScale).rounded(), scale: scale)
     }
 
@@ -543,10 +555,12 @@ private final class Cell: CALayer {
 
     func dropThumbnail() { thumbLayer.contents = nil }
 
-    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, badge: CGImage?,
+    func configure(title: String, icon: CGImage?, thumb: CGImage?, previews: Bool, badge: CGImage?, dimmed: Bool,
                    iconSize: CGFloat, scale: CGFloat) {
         for layer in [self, iconLayer, thumbLayer, badgeLayer, label] { layer.contentsScale = scale }
         iconLayer.contents = icon
+        iconLayer.opacity = dimmed ? 0.4 : 1
+        label.opacity = dimmed ? 0.5 : 1
         thumbLayer.contents = thumb
         badgeLayer.contents = badge
         badgeLayer.isHidden = badge == nil
